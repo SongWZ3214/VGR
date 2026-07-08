@@ -1,18 +1,5 @@
-from transformers.generation import stopping_criteria
-from llava.model.builder import load_pretrained_model
-from llava.mm_utils import get_model_name_from_path, process_images, tokenizer_image_token
-from llava.constants import IMAGE_TOKEN_INDEX, DEFAULT_IMAGE_TOKEN, DEFAULT_IM_START_TOKEN, DEFAULT_IM_END_TOKEN, IGNORE_INDEX
-from llava.conversation import conv_templates, SeparatorStyle
-
-from llava.cache import dLLMCache, dLLMCacheConfig
-from llava.hooks import register_cache_LLaDA_V
-from dataclasses import asdict
-from llava.hooks.fast_dllm_hook import register_fast_dllm_hook, unregister_fast_dllm_hook
-
 from PIL import Image
 import requests
-import copy
-import torch
 import time
 import pandas as pd
 import json
@@ -31,41 +18,50 @@ import sys
 import warnings
 import logging
 from datetime import datetime
+import multiprocessing as mp
+from multiprocessing import Process, Queue, Manager
 
 from refinement_engine import RefinementEngine
 
 prompt_interval_steps = 25
 gen_interval_steps = 7
 transfer_ratio = 0.25
-use_fast_dllm = True  # using fast-dLLM (https://github.com/NVlabs/Fast-dLLM) to speed up generation. Set to True to enable caching or False to test without it. In A100, it uses around 6s to generate 128 tokens.
+use_fast_dllm = False  # using fast-dLLM (https://github.com/NVlabs/Fast-dLLM) to speed up generation. Set to True to enable caching or False to test without it. In A100, it uses around 6s to generate 128 tokens.
 use_dllm_cache = False  # using dLLM-Cache(https://github.com/maomaocun/dLLM-cache) to speed up generation. Set to True to enable caching or False to test without it. In A100, it uses around 25s to generate 128 tokens.
 
 warnings.filterwarnings("ignore")
 
-# 配置参数
-PRETRAINED = "/data0/swz/LLaDA-VGR/train/exp/llada_vgr_lora_rank64"  # 训练好的模型路径
-MODEL_BASE = "jiyatai/ReDiff"  # 基础模型路径
-MODEL_NAME = "llava_llada_lora"  # 模型名称
+REPO_ROOT = Path(__file__).resolve().parents[1]
+WORKSPACE_ROOT = REPO_ROOT.parent
+
+PRETRAINED = os.environ.get("PRETRAINED_MODEL", str(REPO_ROOT / "train" / "exp" / "llada_v_lora_rank64_1227"))
+MODEL_BASE = "GSAI-ML/LLaDA-V"
+MODEL_NAME = "llava_llada_lora"
 DEVICE = "cuda:0"
 DEVICE_MAP = "cuda:0"
+NUM_GPUS = 4
 
-# RefinementEngine 配置参数
 VISION_TOWER_PATH = "google/siglip2-so400m-patch14-384"
-MAX_STEPS = 5  # 最大迭代次数
-JITTER_THRESHOLD = 0.35  # Jitter 阈值
-SPAN_K = 3  # Span 半径
-MASK_EXPANSION = 2  # Mask 扩张
-GLOBAL_SUPPRESS_RADIUS = 3  # 全局抑制半径
-TEMP_DIR = "./cropped_image"  # 临时文件目录
+MAX_STEPS = 6
+JITTER_THRESHOLD = 0.35
+MASK_EXPANSION = 2
+TEMP_DIR = "./cropped_image"
+IMAGE_INPUT_MODE = "both"
+MASK_MODE = "span"
+TOKEN_SELECTION_MODE = "jitter_confidence"
 
-# 数据集路径和输出路径
-DATASET_PATH = "/data0/swz/LLaDA-VGR/exp/DetailCaps/DetailCaps-4870_refined_EN.parquet"
-OUTPUT_DIR = "/data0/swz/LLaDA-VGR/exp/DetailCaps/result/llada_vgr_lora_rank64"  # 输出目录，每个样本会保存为单独的文件
-START_INDEX = 0  # 起始索引（包含），设置为None表示从0开始
-END_INDEX = None  # 终止索引（不包含），设置为None表示处理到末尾
 
-# 中间过程保存参数
-SAVE_CONFIDENCE_INTERVAL = 1  # 控制每隔k步保存一次各token的置信度，设置为None不保存中间过程，设置为数字表示每隔k步保存一次（如5表示每5步保存一次）
+DATASET_PATH = os.environ.get(
+    "DETAILCAPS_DATASET",
+    str(WORKSPACE_ROOT / "exp" / "DetailCaps" / "DetailCaps-4870_refined_EN.parquet"),
+)
+IMAGE_DIR = os.environ.get("DETAILCAPS_IMAGE_DIR", str(WORKSPACE_ROOT / "exp" / "DetailCaps" / "extracted_images"))
+OUTPUT_DIR = os.environ.get(
+    "DETAILCAPS_OUTPUT_DIR",
+    str(WORKSPACE_ROOT / "exp" / "DetailCaps" / "result" / "llada_vgr_0105"),
+)
+START_INDEX = 0
+END_INDEX = None
 
 # 生成参数
 GEN_STEPS = 128
@@ -376,6 +372,166 @@ def find_failed_samples(output_dir: Path) -> List[Tuple[int, dict, Path]]:
     logger.info(f"共找到 {len(failed_samples)} 个失败的样本")
     return failed_samples
 
+def process_data_chunk(
+    gpu_id: int,
+    data_chunk: pd.DataFrame,
+    output_dir: Path,
+    result_queue: Queue,
+    log_file: str
+):
+    """
+    在单个GPU上处理数据块
+    
+    Args:
+        gpu_id: GPU ID (0-3)
+        data_chunk: 要处理的数据块
+        output_dir: 输出目录
+        result_queue: 用于返回结果的队列
+        log_file: 日志文件路径
+    """
+    # 为每个进程设置独立的日志
+    process_logger = logging.getLogger(f"GPU_{gpu_id}")
+    process_logger.setLevel(logging.INFO)
+    process_logger.handlers = []
+    
+    # 文件处理器
+    file_handler = logging.FileHandler(log_file.replace('.log', f'_gpu{gpu_id}.log'), encoding='utf-8')
+    file_handler.setLevel(logging.INFO)
+    file_formatter = logging.Formatter(f'%(asctime)s - GPU{gpu_id} - %(levelname)s - %(message)s')
+    file_handler.setFormatter(file_formatter)
+    process_logger.addHandler(file_handler)
+    
+    device = f"cuda:{gpu_id}"
+    process_logger.info(f"GPU {gpu_id}: 开始初始化 RefinementEngine，使用设备: {device}")
+    process_logger.info(f"GPU {gpu_id}: 模型路径: {PRETRAINED}")
+    process_logger.info(f"GPU {gpu_id}: 基础模型: {MODEL_BASE}")
+    
+    # 创建临时目录
+    temp_dir_gpu = f"{TEMP_DIR}_gpu{gpu_id}"
+    os.makedirs(temp_dir_gpu, exist_ok=True)
+    process_logger.info(f"GPU {gpu_id}: 临时目录: {temp_dir_gpu}")
+    
+    try:
+        # 初始化 RefinementEngine
+        process_logger.info(f"GPU {gpu_id}: 正在加载模型（这可能需要几分钟）...")
+        process_logger.info(f"GPU {gpu_id}: 开始创建 RefinementEngine 实例...")
+        
+        refinement_engine = RefinementEngine(
+            model_path=PRETRAINED,
+            model_base=MODEL_BASE,
+            model_name=MODEL_NAME,
+            vision_tower_path=VISION_TOWER_PATH,
+            device=device,
+            max_steps=MAX_STEPS,
+            jitter_threshold=JITTER_THRESHOLD,
+            image_input_mode=IMAGE_INPUT_MODE,
+            mask_mode=MASK_MODE,
+            token_selection_mode=TOKEN_SELECTION_MODE,
+            mask_expansion=MASK_EXPANSION,
+            temp_dir=temp_dir_gpu,  # 每个GPU使用独立的临时目录
+            logger=process_logger
+        )
+        process_logger.info(f"GPU {gpu_id}: RefinementEngine 初始化完成！")
+        
+        successful_count = 0
+        failed_count = 0
+        
+        process_logger.info(f"GPU {gpu_id}: 开始处理 {len(data_chunk)} 条数据...")
+        
+        for idx, row in tqdm(data_chunk.iterrows(), total=len(data_chunk), 
+                             desc=f"GPU {gpu_id} 处理数据"):
+            try:
+                # 从文件系统读取图像文件
+                image_path = Path(IMAGE_DIR) / f"{idx:04d}.jpg"
+                if not image_path.exists():
+                    process_logger.warning(f"GPU {gpu_id}: 警告: 第 {idx} 条数据的图片文件不存在: {image_path}")
+                    error_result = {
+                        'index': int(idx),
+                        'error': f'Image file not found: {image_path}',
+                        **{col: str(row[col]) if not pd.isna(row[col]) else None 
+                           for col in data_chunk.columns if col != 'binary'}
+                    }
+                    output_file = output_dir / f"{idx:06d}.json"
+                    with open(output_file, 'w', encoding='utf-8') as f:
+                        json.dump(error_result, f, ensure_ascii=False, indent=2)
+                    failed_count += 1
+                    continue
+                
+                # 使用文件路径作为图像数据
+                image_data = str(image_path)
+                
+                # 处理样本
+                result = process_single_sample(
+                    refinement_engine,
+                    image_data, PROMPT_TEXT
+                )
+                
+                if result is None:
+                    error_result = {
+                        'index': int(idx),
+                        'error': 'Failed to load or process image',
+                        'image_path': str(image_path),
+                        **{col: str(row[col]) if not pd.isna(row[col]) else None for col in data_chunk.columns}
+                    }
+                    output_file = output_dir / f"{idx:06d}.json"
+                    with open(output_file, 'w', encoding='utf-8') as f:
+                        json.dump(error_result, f, ensure_ascii=False, indent=2)
+                    failed_count += 1
+                    continue
+                
+                # 构建结果
+                data_result = {
+                    'index': int(idx),
+                    'image_path': str(image_path),
+                    **result,
+                    **{col: str(row[col]) if not pd.isna(row[col]) else None 
+                       for col in data_chunk.columns if col != 'binary'}
+                }
+                
+                # 保存结果
+                output_file = output_dir / f"{idx:06d}.json"
+                with open(output_file, 'w', encoding='utf-8') as f:
+                    json.dump(data_result, f, ensure_ascii=False, indent=2)
+                
+                successful_count += 1
+                
+            except Exception as e:
+                process_logger.error(f"GPU {gpu_id}: 处理第 {idx} 条数据时出错: {e}")
+                import traceback
+                process_logger.error(traceback.format_exc())
+                error_result = {
+                    'index': int(idx),
+                    'error': str(e),
+                    **{col: str(row[col]) if not pd.isna(row[col]) else None 
+                       for col in data_chunk.columns if col != 'binary'}
+                }
+                output_file = output_dir / f"{idx:06d}.json"
+                with open(output_file, 'w', encoding='utf-8') as f:
+                    json.dump(error_result, f, ensure_ascii=False, indent=2)
+                failed_count += 1
+        
+        # 返回结果
+        result_queue.put({
+            'gpu_id': gpu_id,
+            'successful_count': successful_count,
+            'failed_count': failed_count,
+            'total_count': successful_count + failed_count
+        })
+        
+        process_logger.info(f"GPU {gpu_id}: 处理完成！成功: {successful_count}, 失败: {failed_count}")
+        
+    except Exception as e:
+        process_logger.error(f"GPU {gpu_id}: 进程异常: {e}")
+        import traceback
+        process_logger.error(traceback.format_exc())
+        result_queue.put({
+            'gpu_id': gpu_id,
+            'successful_count': 0,
+            'failed_count': len(data_chunk),
+            'total_count': len(data_chunk),
+            'error': str(e)
+        })
+
 def reprocess_failed_samples(
     refinement_engine: RefinementEngine,
     df: pd.DataFrame, 
@@ -406,28 +562,15 @@ def reprocess_failed_samples(
             
             row = df.loc[sample_index]
             
-            # 获取图像数据
-            image_data = row.get('binary')
-            if pd.isna(image_data) or image_data == '':
-                logger.warning(f"  警告: 样本 {sample_index} 没有有效的图像数据")
+            # 从文件系统读取图像文件
+            image_path = Path(IMAGE_DIR) / f"{sample_index:04d}.jpg"
+            if not image_path.exists():
+                logger.warning(f"  警告: 样本 {sample_index} 的图片文件不存在: {image_path}")
                 failed_count += 1
                 continue
             
-            # 检查数据类型并转换
-            if isinstance(image_data, bytes):
-                pass
-            elif isinstance(image_data, str):
-                pass
-            else:
-                try:
-                    if hasattr(image_data, 'tobytes'):
-                        image_data = image_data.tobytes()
-                    else:
-                        image_data = str(image_data)
-                except Exception as e:
-                    logger.warning(f"  警告: 样本 {sample_index} 的图像数据类型无法处理: {type(image_data)}, 错误: {e}")
-                    failed_count += 1
-                    continue
+            # 使用文件路径作为图像数据
+            image_data = str(image_path)
             
             # 处理样本
             result = process_single_sample(
@@ -443,15 +586,14 @@ def reprocess_failed_samples(
             # 构建结果，移除 error 字段，保留其他原有字段（如果有）
             data_result = {
                 'index': int(sample_index),
-                'binary_data_length': len(str(image_data)) if image_data else 0,
-                'binary_data_preview': str(image_data)[:50] + '...' if image_data and len(str(image_data)) > 50 else str(image_data),
+                'image_path': str(image_path),
                 **result,  # 包含新的 generated_text, refinement_metadata等
                 # 保留原有数据中的其他字段（除了 error 和生成相关的字段）
                 **{col: old_data[col] for col in old_data.keys() 
                    if col not in ['error', 'generated_text', 'token_details', 'num_tokens', 
                                  'average_confidence', 'min_confidence', 'max_confidence',
                                  'intermediate_confidence_history', 'binary_data_length', 'binary_data_preview',
-                                 'refinement_metadata']}
+                                 'refinement_metadata', 'image_path', 'binary']}
             }
             
             # 保存结果到原文件（覆盖）
@@ -484,25 +626,25 @@ def main():
     logger.info(f"日志文件: {log_file}")
     
     # 初始化 RefinementEngine
-    logger.info(f"正在初始化 RefinementEngine...")
-    logger.info(f"模型路径: {PRETRAINED}")
-    logger.info(f"基础模型: {MODEL_BASE}")
+    # logger.info(f"正在初始化 RefinementEngine...")
+    # logger.info(f"模型路径: {PRETRAINED}")
+    # logger.info(f"基础模型: {MODEL_BASE}")
     
-    refinement_engine = RefinementEngine(
-        model_path=PRETRAINED,
-        model_base=MODEL_BASE,
-        model_name=MODEL_NAME,
-        vision_tower_path=VISION_TOWER_PATH,
-        device=DEVICE,
-        max_steps=MAX_STEPS,
-        jitter_threshold=JITTER_THRESHOLD,
-        span_k=SPAN_K,
-        mask_expansion=MASK_EXPANSION,
-        global_suppress_radius=GLOBAL_SUPPRESS_RADIUS,
-        temp_dir=TEMP_DIR,
-        logger=logger  # 传递logger给RefinementEngine
-    )
-    logger.info("RefinementEngine 初始化完成")
+    # refinement_engine = RefinementEngine(
+    #     model_path=PRETRAINED,
+    #     model_base=MODEL_BASE,
+    #     model_name=MODEL_NAME,
+    #     vision_tower_path=VISION_TOWER_PATH,
+    #     device=DEVICE,
+    #     max_steps=MAX_STEPS,
+    #     jitter_threshold=JITTER_THRESHOLD,
+    #     span_k=SPAN_K,
+    #     mask_expansion=MASK_EXPANSION,
+    #     global_suppress_radius=GLOBAL_SUPPRESS_RADIUS,
+    #     temp_dir=TEMP_DIR,
+    #     logger=logger  # 传递logger给RefinementEngine
+    # )
+    # logger.info("RefinementEngine 初始化完成")
     
     # 加载数据集
     logger.info(f"正在加载数据集: {DATASET_PATH}")
@@ -510,18 +652,12 @@ def main():
     logger.info(f"数据集包含 {len(df)} 条数据")
     logger.info(f"列名: {list(df.columns)}")
     
-    # 检查binary列的数据类型
-    if 'binary' in df.columns:
-        sample_val = df['binary'].iloc[0] if len(df) > 0 else None
-        logger.info(f"binary列数据类型: {df['binary'].dtype}")
-        if sample_val is not None:
-            logger.info(f"binary列示例数据类型: {type(sample_val)}")
-            if isinstance(sample_val, str):
-                logger.info(f"binary列示例数据长度: {len(sample_val)}")
-                logger.info(f"binary列示例数据前100个字符: {sample_val[:100]}")
-            elif isinstance(sample_val, bytes):
-                logger.info(f"binary列示例数据长度: {len(sample_val)}")
-                logger.info(f"binary列示例数据前100个字节: {sample_val[:100]}")
+    # 检查图片目录
+    image_dir_path = Path(IMAGE_DIR)
+    if not image_dir_path.exists():
+        logger.error(f"错误: 图片目录不存在: {IMAGE_DIR}")
+        raise FileNotFoundError(f"图片目录不存在: {IMAGE_DIR}")
+    logger.info(f"图片目录: {IMAGE_DIR}")
     
     # 保存完整的原始数据集（用于重新处理失败样本）
     df_full = df.copy()
@@ -534,14 +670,14 @@ def main():
     logger.info("="*60)
     failed_samples = find_failed_samples(output_dir)
     
-    if failed_samples:
-        logger.info(f"\n找到 {len(failed_samples)} 个失败的样本，开始重新处理...")
-        reprocess_failed_samples(
-            refinement_engine,
-            df_full, failed_samples, output_dir  # 使用完整数据集
-        )
-    else:
-        logger.info("\n没有发现失败的样本，所有文件都包含有效的 generated_text")
+    # if failed_samples:
+    #     logger.info(f"\n找到 {len(failed_samples)} 个失败的样本，开始重新处理...")
+    #     reprocess_failed_samples(
+    #         refinement_engine,
+    #         df_full, failed_samples, output_dir  # 使用完整数据集
+    #     )
+    # else:
+    #     logger.info("\n没有发现失败的样本，所有文件都包含有效的 generated_text")
     
     # 处理数据区间
     if START_INDEX is None and END_INDEX is None:
@@ -564,121 +700,96 @@ def main():
     logger.info(f"\n处理数据区间: [{start_idx}, {end_idx})，共 {len(df)} 条数据")
     
     logger.info("\n" + "="*60)
-    logger.info("步骤 2: 处理新数据")
+    logger.info("步骤 2: 处理新数据（多GPU并行）")
     logger.info("="*60)
     
-    # 处理每条数据
-    successful_count = 0
-    failed_count = 0
-    logger.info(f"\n开始处理 {len(df)} 条数据...")
+    # 使用多GPU并行处理
+    logger.info(f"\n开始使用 {NUM_GPUS} 张GPU并行处理 {len(df)} 条数据...")
     
-    for idx, row in tqdm(df.iterrows(), total=len(df), desc="处理数据"):
-        try:
-            # 获取图像数据（可能是Base64字符串或字节数据）
-            image_data = row.get('binary')
-            if pd.isna(image_data) or image_data == '':
-                logger.warning(f"警告: 第 {idx} 条数据没有有效的图像数据")
-                error_result = {
-                    'index': int(idx),
-                    'error': 'No valid image data',
-                    **{col: str(row[col]) if not pd.isna(row[col]) else None for col in df.columns}
-                }
-                # 保存错误结果到单独文件
-                output_file = output_dir / f"{idx:06d}.json"
-                with open(output_file, 'w', encoding='utf-8') as f:
-                    json.dump(error_result, f, ensure_ascii=False, indent=2)
-                failed_count += 1
-                continue
-            
-            # 检查数据类型并转换
-            if isinstance(image_data, bytes):
-                # 如果已经是字节数据，直接使用（可能是原始图像数据）
-                pass
-            elif isinstance(image_data, str):
-                pass
-            else:
-                # 其他类型，尝试转换为字节或字符串
-                try:
-                    if hasattr(image_data, 'tobytes'):
-                        # 如果是numpy数组或其他可转换为字节的对象
-                        image_data = image_data.tobytes()
-                    else:
-                        # 尝试转换为字符串再处理
-                        image_data = str(image_data)
-                except Exception as e:
-                    logger.warning(f"警告: 第 {idx} 条数据的图像数据类型无法处理: {type(image_data)}, 错误: {e}")
-                    error_result = {
-                        'index': int(idx),
-                        'error': f'Unsupported data type: {type(image_data)}',
-                        **{col: str(row[col]) if not pd.isna(row[col]) else None for col in df.columns}
-                    }
-                    # 保存错误结果到单独文件
-                    output_file = output_dir / f"{idx:06d}.json"
-                    with open(output_file, 'w', encoding='utf-8') as f:
-                        json.dump(error_result, f, ensure_ascii=False, indent=2)
-                    failed_count += 1
-                    continue
-            
-            # 处理样本
-            result = process_single_sample(
-                refinement_engine,
-                image_data, PROMPT_TEXT
+    # 将数据分割成NUM_GPUS份
+    chunk_size = len(df) // NUM_GPUS
+    chunks = []
+    for i in range(NUM_GPUS):
+        start_idx = i * chunk_size
+        if i == NUM_GPUS - 1:
+            # 最后一份包含所有剩余数据
+            end_idx = len(df)
+        else:
+            end_idx = (i + 1) * chunk_size
+        chunk = df.iloc[start_idx:end_idx]
+        chunks.append(chunk)
+        logger.info(f"GPU {i}: 分配 {len(chunk)} 条数据 (索引 {start_idx} 到 {end_idx-1})")
+    
+    # 创建结果队列
+    manager = Manager()
+    result_queue = manager.Queue()
+    
+    # 创建进程列表
+    processes = []
+    log_file_base = str(log_file).replace('.log', '')
+    
+    # 启动多个进程（添加延迟以避免同时加载模型导致资源竞争）
+    for gpu_id in range(NUM_GPUS):
+        if len(chunks[gpu_id]) > 0:
+            p = Process(
+                target=process_data_chunk,
+                args=(gpu_id, chunks[gpu_id], output_dir, result_queue, log_file_base)
             )
+            p.start()
+            processes.append(p)
+            logger.info(f"启动 GPU {gpu_id} 进程 (PID: {p.pid})")
             
-            if result is None:
-                error_result = {
-                    'index': int(idx),
-                    'error': 'Failed to load or process image',
-                    **{col: str(row[col]) if not pd.isna(row[col]) else None for col in df.columns if col != 'binary'}
-                }
-                # 保存错误结果到单独文件
-                output_file = output_dir / f"{idx:06d}.json"
-                with open(output_file, 'w', encoding='utf-8') as f:
-                    json.dump(error_result, f, ensure_ascii=False, indent=2)
-                failed_count += 1
-                continue
-            
-            # 构建结果（不保存完整的Base64数据，因为太大）
-            data_result = {
-                'index': int(idx),
-                'binary_data_length': len(str(image_data)) if image_data else 0,  # 只保存数据长度
-                'binary_data_preview': str(image_data)[:50] + '...' if image_data and len(str(image_data)) > 50 else str(image_data),  # 只保存前50个字符作为预览
-                **result,  # 包含generated_text, refinement_metadata等
-                # 保存原始数据的所有列（不保存完整的binary，因为Base64数据太大）
-                **{col: str(row[col]) if not pd.isna(row[col]) else None 
-                   for col in df.columns if col != 'binary'}
-            }
-            
-            # 保存每个样本的结果到单独文件
-            output_file = output_dir / f"{idx:06d}.json"
-            with open(output_file, 'w', encoding='utf-8') as f:
-                json.dump(data_result, f, ensure_ascii=False, indent=2)
-            
-            successful_count += 1
-            
-        except Exception as e:
-            logger.error(f"\n处理第 {idx} 条数据时出错: {e}")
-            import traceback
-            logger.error(traceback.format_exc())
-            error_result = {
-                'index': int(idx),
-                'error': str(e),
-                **{col: str(row[col]) if not pd.isna(row[col]) else None for col in df.columns}
-            }
-            # 保存错误结果到单独文件
-            output_file = output_dir / f"{idx:06d}.json"
-            with open(output_file, 'w', encoding='utf-8') as f:
-                json.dump(error_result, f, ensure_ascii=False, indent=2)
-            failed_count += 1
+            # 添加延迟，避免所有进程同时加载模型
+            # 每个进程延迟 gpu_id * 5 秒，让它们错开启动
+            if gpu_id < NUM_GPUS - 1:  # 最后一个进程不需要延迟
+                delay = (gpu_id + 1) * 5  # 5秒、10秒、15秒...
+                logger.info(f"等待 {delay} 秒后启动下一个GPU进程...")
+                time.sleep(delay)
+        else:
+            logger.info(f"GPU {gpu_id}: 没有数据需要处理，跳过")
+    
+    # 等待所有进程完成
+    logger.info(f"\n等待 {len(processes)} 个进程完成...")
+    logger.info("提示: 模型加载可能需要几分钟时间，请耐心等待...")
+    logger.info("提示: 可以查看各GPU的独立日志文件了解详细进度")
+    
+    for idx, p in enumerate(processes):
+        logger.info(f"等待进程 {p.pid} (GPU {idx}) 完成...")
+        p.join()
+        logger.info(f"进程 {p.pid} (GPU {idx}) 已完成")
+    
+    # 收集结果
+    total_successful = 0
+    total_failed = 0
+    total_count = 0
+    
+    logger.info("\n收集各GPU的处理结果...")
+    while not result_queue.empty():
+        result = result_queue.get()
+        gpu_id = result['gpu_id']
+        successful = result['successful_count']
+        failed = result['failed_count']
+        count = result['total_count']
+        
+        total_successful += successful
+        total_failed += failed
+        total_count += count
+        
+        if 'error' in result:
+            logger.error(f"GPU {gpu_id}: 处理过程中出现错误: {result['error']}")
+        else:
+            logger.info(f"GPU {gpu_id}: 成功 {successful} 条, 失败 {failed} 条, 总计 {count} 条")
     
     # 统计信息
-    total_count = successful_count + failed_count
-    logger.info(f"\n处理完成！")
+    logger.info(f"\n" + "="*60)
+    logger.info(f"所有GPU处理完成！")
     logger.info(f"总计: {total_count} 条")
-    logger.info(f"成功: {successful_count} 条")
-    logger.info(f"失败: {failed_count} 条")
+    logger.info(f"成功: {total_successful} 条")
+    logger.info(f"失败: {total_failed} 条")
     logger.info(f"结果已保存到目录: {output_dir}")
-    logger.info(f"每个样本的结果保存在单独的文件中，文件名格式: {idx:06d}.json")
+    logger.info(f"每个样本的结果保存在单独的文件中，文件名格式: XXXXXX.json")
+    logger.info(f"各GPU的日志文件: {log_file_base}_gpu0.log 到 {log_file_base}_gpu{NUM_GPUS-1}.log")
+    logger.info("="*60)
     
     # 恢复标准输出和标准错误
     if tee_stdout:
@@ -689,6 +800,10 @@ def main():
         tee_stderr.close()
 
 if __name__ == "__main__":
+    try:
+        mp.set_start_method('spawn', force=True)
+    except RuntimeError:
+        pass
     try:
         main()
     except Exception as e:
